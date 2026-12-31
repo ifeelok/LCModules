@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.4"
+let lcModulesVersion = "0.1.5"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
@@ -797,16 +797,20 @@ struct ModulesView: View {
             if state.signingIDs.contains(item.id) {
                 ProgressView()
             } else if item.signed == false && !editMode {
-                Button("签名") { state.sign([item]) }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
+                Button { state.sign([item]) } label: {
+                    Image(systemName: "signature")
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .fixedSize()
             }
             if !editMode {
                 Toggle("", isOn: Binding(
                     get: { item.enabled },
                     set: { _ in state.toggleEnabled(item) }))
                     .labelsHidden()
+                    .controlSize(.small)
             }
         }
         .padding(12)
