@@ -1,0 +1,742 @@
+import Combine
+import Foundation
+import ObjectiveC
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+let lcModulesVersion = "0.1.0"
+
+@_silgen_name("LCModulesOwnPath")
+func lcModulesOwnPath() -> UnsafePointer<CChar>
+
+@_silgen_name("LCModulesCheckSignature")
+func lcModulesCheckSignature(_ path: UnsafePointer<CChar>) -> Bool
+
+@_cdecl("LCModulesTabViewController")
+public func lcModulesTabViewController() -> UIViewController {
+    MainActor.assumeIsolated {
+        UIHostingController(rootView: ModulesView())
+    }
+}
+
+// MARK: - Models
+
+struct ModuleItem: Identifiable, Hashable {
+    var url: URL
+    var folder: String
+    var name: String
+    var isFramework: Bool
+    var enabled: Bool
+    var size: Int64
+    var modified: Date
+    var signed: Bool?
+    var id: String { url.path }
+    var displayName: String {
+        var text = name
+        if text.hasSuffix(".disabled") { text = String(text.dropLast(9)) }
+        return text
+    }
+    var binaryURL: URL {
+        guard isFramework else { return url }
+        return Bundle(url: url)?.executableURL ?? url
+    }
+}
+
+struct ModuleFolder: Identifiable {
+    var name: String
+    var items: [ModuleItem]
+    var id: String { name }
+}
+
+// MARK: - State
+
+@MainActor
+final class ModulesState: ObservableObject {
+    static let shared = ModulesState()
+    @Published var folders: [ModuleFolder] = []
+    @Published var message: String?
+    @Published var signingIDs: Set<String> = []
+    @Published var latestPluginVersion: String?
+    @Published var pluginUpdateURL: URL?
+    @Published var updatingPlugin = false
+    private var didAutoCheckPlugin = false
+
+    var tweaksURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Tweaks")
+    }
+
+    var unsignedItems: [ModuleItem] {
+        folders.flatMap(\.items).filter { $0.signed == false }
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        let root = tweaksURL
+        var names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        names = names.filter { name in
+            var isDir: ObjCBool = false
+            return fm.fileExists(
+                atPath: root.appendingPathComponent(name).path,
+                isDirectory: &isDir) && isDir.boolValue
+        }
+        let priority = ["UIAddOns", "global"]
+        names.sort {
+            let a = priority.firstIndex(of: $0) ?? 99
+            let b = priority.firstIndex(of: $1) ?? 99
+            if a != b { return a < b }
+            return $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        folders = names.map { folder in
+            let dir = root.appendingPathComponent(folder)
+            let files = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys:
+                    [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]))
+                ?? []
+            var items: [ModuleItem] = []
+            for file in files {
+                var base = file.lastPathComponent
+                let enabled = !base.hasSuffix(".disabled")
+                if !enabled { base = String(base.dropLast(9)) }
+                let isFramework = base.hasSuffix(".framework")
+                guard isFramework || base.hasSuffix(".dylib") else { continue }
+                let values = try? file.resourceValues(forKeys:
+                    [.fileSizeKey, .contentModificationDateKey])
+                var size = Int64(values?.fileSize ?? 0)
+                if isFramework {
+                    size = Self.directorySize(file)
+                }
+                items.append(ModuleItem(
+                    url: file, folder: folder, name: file.lastPathComponent,
+                    isFramework: isFramework, enabled: enabled, size: size,
+                    modified: values?.contentModificationDate ?? .distantPast,
+                    signed: nil))
+            }
+            items.sort { $0.modified > $1.modified }
+            return ModuleFolder(name: folder, items: items)
+        }
+        checkSignatures()
+    }
+
+    private static func directorySize(_ url: URL) -> Int64 {
+        var total: Int64 = 0
+        if let walker = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey]) {
+            for case let file as URL in walker {
+                total += Int64((try? file.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
+    private func checkSignatures() {
+        let snapshot = folders
+        Task.detached(priority: .userInitiated) {
+            var result: [String: Bool] = [:]
+            for folder in snapshot {
+                for item in folder.items {
+                    result[item.id] = item.binaryURL.path.withCString {
+                        lcModulesCheckSignature($0)
+                    }
+                }
+            }
+            await MainActor.run {
+                for index in self.folders.indices {
+                    for itemIndex in self.folders[index].items.indices {
+                        let id = self.folders[index].items[itemIndex].id
+                        if let value = result[id] {
+                            self.folders[index].items[itemIndex].signed = value
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Signing via LiveContainer's internal signer
+
+    func sign(_ items: [ModuleItem]) {
+        let targets = items.filter { !signingIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        guard let cls = NSClassFromString("LCUtils") else {
+            message = "找不到 LC 签名接口，请确认 LiveContainer 版本"
+            return
+        }
+        let selector = NSSelectorFromString(
+            "signFilesWithURLs:completionHandler:")
+        guard let method = class_getClassMethod(cls, selector) else {
+            message = "LC 签名接口不存在，请确认 LiveContainer 版本"
+            return
+        }
+        typealias Fn = @convention(c) (
+            AnyClass, Selector, NSArray,
+            @escaping (Bool, NSError?) -> Void) -> AnyObject?
+        let fn = unsafeBitCast(method_getImplementation(method), to: Fn.self)
+        for item in targets { signingIDs.insert(item.id) }
+        let urls = targets.map { $0.binaryURL } as NSArray
+        _ = fn(cls, selector, urls) { [weak self] success, error in
+            Task { @MainActor in
+                guard let self else { return }
+                for item in targets { self.signingIDs.remove(item.id) }
+                if success {
+                    self.message = "已签名 \(targets.count) 个模块，重启 LiveContainer 生效"
+                } else {
+                    self.message = "签名失败：\(error?.localizedDescription ?? "未知错误")（确认已导入证书）"
+                }
+                self.reload()
+            }
+        }
+    }
+
+    // MARK: File operations
+
+    func toggleEnabled(_ item: ModuleItem) {
+        let fm = FileManager.default
+        let destination: URL
+        if item.enabled {
+            destination = item.url.appendingPathExtension("disabled")
+        } else {
+            destination = item.url.deletingPathExtension()
+        }
+        do {
+            try fm.moveItem(at: item.url, to: destination)
+        } catch {
+            message = "操作失败：\(error.localizedDescription)"
+        }
+        reload()
+    }
+
+    func delete(_ items: [ModuleItem]) {
+        for item in items {
+            try? FileManager.default.removeItem(at: item.url)
+        }
+        reload()
+    }
+
+    func rename(_ item: ModuleItem, to newName: String) {
+        var name = newName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        let suffix = item.isFramework ? ".framework" : ".dylib"
+        if !name.hasSuffix(suffix) { name += suffix }
+        if !item.enabled { name += ".disabled" }
+        let destination = item.url.deletingLastPathComponent()
+            .appendingPathComponent(name)
+        do {
+            try FileManager.default.moveItem(at: item.url, to: destination)
+        } catch {
+            message = "重命名失败：\(error.localizedDescription)"
+        }
+        reload()
+    }
+
+    func move(_ item: ModuleItem, toFolder folder: String) {
+        let destination = tweaksURL.appendingPathComponent(folder)
+            .appendingPathComponent(item.name)
+        do {
+            try FileManager.default.moveItem(at: item.url, to: destination)
+        } catch {
+            message = "移动失败：\(error.localizedDescription)"
+        }
+        reload()
+    }
+
+    func createFolder(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: tweaksURL.appendingPathComponent(trimmed),
+                withIntermediateDirectories: true)
+        } catch {
+            message = "新建失败：\(error.localizedDescription)"
+        }
+        reload()
+    }
+
+    func importFiles(_ urls: [URL], toFolder folder: String) {
+        let fm = FileManager.default
+        var imported = 0
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let destination = tweaksURL.appendingPathComponent(folder)
+                .appendingPathComponent(url.lastPathComponent)
+            try? fm.removeItem(at: destination)
+            do {
+                try fm.copyItem(at: url, to: destination)
+                imported += 1
+            } catch {
+                message = "导入失败：\(error.localizedDescription)"
+            }
+        }
+        if imported > 0 {
+            message = "已导入 \(imported) 个模块到 \(folder)，记得签名"
+        }
+        reload()
+    }
+
+    // MARK: Plugin self-update
+
+    func checkPluginUpdate(manual: Bool = false) async {
+        if !manual {
+            guard !didAutoCheckPlugin else { return }
+            didAutoCheckPlugin = true
+        }
+        guard let url = URL(string:
+            "https://github.com/ifeelok/LCModules/releases/latest")
+        else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        guard let (_, response) = try? await URLSession.shared
+                .data(for: request),
+              let finalURL = response.url,
+              let tag = finalURL.pathComponents.last,
+              tag.hasPrefix("v") else {
+            if manual { message = "检查更新失败，请稍后再试" }
+            return
+        }
+        let version = String(tag.dropFirst())
+        guard version.compare(lcModulesVersion, options: .numeric)
+                == .orderedDescending else {
+            if manual { message = "已是最新版 v\(lcModulesVersion)" }
+            return
+        }
+        latestPluginVersion = version
+        pluginUpdateURL = URL(string:
+            "https://github.com/ifeelok/LCModules/releases/download/"
+            + "\(tag)/LCModules.dylib")
+        if manual { message = "发现新版 v\(version)，点顶部横幅更新" }
+    }
+
+    func updatePlugin() {
+        guard let pluginUpdateURL, !updatingPlugin else { return }
+        updatingPlugin = true
+        Task {
+            defer { updatingPlugin = false }
+            do {
+                let (file, _) = try await URLSession.shared
+                    .download(from: pluginUpdateURL)
+                let data = try Data(contentsOf: file)
+                let ownPath = String(cString: lcModulesOwnPath())
+                try data.write(to: URL(fileURLWithPath: ownPath),
+                               options: .atomic)
+                latestPluginVersion = nil
+                message = "已更新到最新版。请在模块页给 LCModules 重新签名，然后彻底退出并重开 LiveContainer 生效。"
+                reload()
+            } catch {
+                message = "插件更新失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - UI
+
+struct ModulesView: View {
+    @ObservedObject private var state = ModulesState.shared
+    @State private var query = ""
+    @State private var editMode = false
+    @State private var selection: Set<String> = []
+    @State private var detailItem: ModuleItem?
+    @State private var renameItem: ModuleItem?
+    @State private var renameText = ""
+    @State private var shareItem: ModuleItem?
+    @State private var deleteItems: [ModuleItem] = []
+    @State private var importingFolder: String?
+    @State private var newFolderText = ""
+    @State private var showNewFolder = false
+
+    private var visibleFolders: [ModuleFolder] {
+        guard !query.isEmpty else { return state.folders }
+        return state.folders.compactMap { folder in
+            let items = folder.items.filter {
+                $0.displayName.localizedCaseInsensitiveContains(query)
+            }
+            return items.isEmpty ? nil
+                : ModuleFolder(name: folder.name, items: items)
+        }
+    }
+
+    private var selectedItems: [ModuleItem] {
+        state.folders.flatMap(\.items).filter { selection.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if let version = state.latestPluginVersion {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                            Text("插件有新版 v\(version)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button(state.updatingPlugin ? "更新中…" : "更新插件") {
+                                state.updatePlugin()
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .disabled(state.updatingPlugin)
+                        }
+                        .padding(12)
+                        .background(Color.blue.opacity(0.15),
+                                    in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(.blue)
+                    }
+
+                    if !state.unsignedItems.isEmpty && !editMode {
+                        Button {
+                            state.sign(state.unsignedItems)
+                        } label: {
+                            Label("签全部未签名的（\(state.unsignedItems.count)）",
+                                  systemImage: "signature")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    }
+
+                    ForEach(visibleFolders) { folder in
+                        folderSection(folder)
+                    }
+
+                    Button {
+                        Task { await state.checkPluginUpdate(manual: true) }
+                    } label: {
+                        Text("LCModules v\(lcModulesVersion)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(16)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("模块")
+            .searchable(text: $query, prompt: "搜索模块")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(editMode ? "完成" : "多选") {
+                        editMode.toggle()
+                        selection = []
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            showNewFolder = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            state.reload()
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if editMode {
+                    HStack(spacing: 12) {
+                        Text("已选 \(selection.count)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("签名") { state.sign(selectedItems) }
+                            .disabled(selection.isEmpty)
+                        Button("删除", role: .destructive) {
+                            deleteItems = selectedItems
+                        }
+                        .disabled(selection.isEmpty)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                }
+            }
+            .refreshable { state.reload() }
+            .task {
+                state.reload()
+                await state.checkPluginUpdate()
+            }
+            .sheet(item: $detailItem) { item in detailView(item) }
+            .sheet(item: $shareItem) { item in
+                ShareSheet(items: [item.url])
+            }
+            .fileImporter(
+                isPresented: Binding(
+                    get: { importingFolder != nil },
+                    set: { if !$0 { importingFolder = nil } }),
+                allowedContentTypes: [.data],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result,
+                   let folder = importingFolder {
+                    state.importFiles(urls, toFolder: folder)
+                }
+                importingFolder = nil
+            }
+            .alert("重命名", isPresented: Binding(
+                get: { renameItem != nil },
+                set: { if !$0 { renameItem = nil } }
+            )) {
+                TextField("新名字", text: $renameText)
+                Button("取消", role: .cancel) { renameItem = nil }
+                Button("确定") {
+                    if let item = renameItem {
+                        state.rename(item, to: renameText)
+                    }
+                    renameItem = nil
+                }
+            }
+            .alert("新建文件夹", isPresented: $showNewFolder) {
+                TextField("文件夹名（如应用 Bundle ID）", text: $newFolderText)
+                Button("取消", role: .cancel) { newFolderText = "" }
+                Button("创建") {
+                    state.createFolder(newFolderText)
+                    newFolderText = ""
+                }
+            }
+            .confirmationDialog(
+                "删除 \(deleteItems.count) 个模块？",
+                isPresented: Binding(
+                    get: { !deleteItems.isEmpty },
+                    set: { if !$0 { deleteItems = [] } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    state.delete(deleteItems)
+                    deleteItems = []
+                    selection = []
+                }
+                Button("取消", role: .cancel) { deleteItems = [] }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { state.message != nil },
+                set: { if !$0 { state.message = nil } }
+            )) {
+                Button("好", role: .cancel) { state.message = nil }
+            } message: {
+                Text(state.message ?? "")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func folderSection(_ folder: ModuleFolder) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(folder.name).font(.headline)
+                Text("\(folder.items.count)")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    importingFolder = folder.name
+                } label: {
+                    Label("导入", systemImage: "square.and.arrow.down")
+                        .font(.subheadline)
+                }
+            }
+            if folder.items.isEmpty {
+                Text("暂无模块")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 18))
+            } else {
+                ForEach(folder.items) { item in
+                    row(item)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: ModuleItem) -> some View {
+        HStack(spacing: 12) {
+            if editMode {
+                Image(systemName: selection.contains(item.id)
+                      ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selection.contains(item.id)
+                                     ? Color.accentColor : .secondary)
+                    .font(.title3)
+            }
+            Image(systemName: item.isFramework
+                  ? "shippingbox" : "puzzlepiece.extension")
+                .font(.title3)
+                .foregroundStyle(item.enabled ? Color.accentColor : .secondary)
+                .frame(width: 36, height: 36)
+                .background(Color.secondary.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(item.enabled ? .primary : .secondary)
+                HStack(spacing: 6) {
+                    signBadge(item)
+                    Text(ByteCountFormatter.string(
+                        fromByteCount: item.size, countStyle: .file))
+                    Text(item.modified.formatted(
+                        date: .abbreviated, time: .shortened))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if state.signingIDs.contains(item.id) {
+                ProgressView()
+            } else if item.signed == false && !editMode {
+                Button("签名") { state.sign([item]) }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+            }
+            if !editMode {
+                Toggle("", isOn: Binding(
+                    get: { item.enabled },
+                    set: { _ in state.toggleEnabled(item) }))
+                    .labelsHidden()
+            }
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .onTapGesture {
+            if editMode {
+                if selection.contains(item.id) {
+                    selection.remove(item.id)
+                } else {
+                    selection.insert(item.id)
+                }
+            } else {
+                detailItem = item
+            }
+        }
+        .contextMenu {
+            Button { state.sign([item]) } label: {
+                Label("签名", systemImage: "signature")
+            }
+            Button {
+                renameText = item.displayName
+                renameItem = item
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Menu {
+                ForEach(state.folders.map(\.name).filter { $0 != item.folder },
+                        id: \.self) { folder in
+                    Button(folder) { state.move(item, toFolder: folder) }
+                }
+            } label: {
+                Label("移动到", systemImage: "folder")
+            }
+            Button { shareItem = item } label: {
+                Label("分享导出", systemImage: "square.and.arrow.up")
+            }
+            Button(role: .destructive) {
+                deleteItems = [item]
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func signBadge(_ item: ModuleItem) -> some View {
+        switch item.signed {
+        case .some(true):
+            Label("已签名", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+        case .some(false):
+            Label("未签名", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        case .none:
+            Text("检查中…")
+        }
+    }
+
+    @ViewBuilder
+    private func detailView(_ item: ModuleItem) -> some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 8) {
+                        Text("签名状态")
+                        Spacer()
+                        signBadge(item)
+                    }
+                    infoRow("文件夹", item.folder)
+                    infoRow("大小", ByteCountFormatter.string(
+                        fromByteCount: item.size, countStyle: .file))
+                    infoRow("修改时间", item.modified.formatted(
+                        date: .abbreviated, time: .standard))
+                    infoRow("状态", item.enabled ? "已启用" : "已禁用")
+                    infoRow("路径", item.url.path)
+                }
+                Section {
+                    Button {
+                        state.sign([item])
+                        detailItem = nil
+                    } label: {
+                        Label("签名此模块", systemImage: "signature")
+                    }
+                    Button {
+                        state.toggleEnabled(item)
+                        detailItem = nil
+                    } label: {
+                        Label(item.enabled ? "禁用" : "启用",
+                              systemImage: item.enabled
+                                ? "pause.circle" : "play.circle")
+                    }
+                    Button {
+                        shareItem = item
+                        detailItem = nil
+                    } label: {
+                        Label("分享导出", systemImage: "square.and.arrow.up")
+                    }
+                    Button(role: .destructive) {
+                        deleteItems = [item]
+                        detailItem = nil
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+            .navigationTitle(item.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.subheadline)
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(
+        _ controller: UIActivityViewController, context: Context) {}
+}
