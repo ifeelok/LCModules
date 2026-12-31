@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.3"
+let lcModulesVersion = "0.1.4"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
@@ -867,11 +867,15 @@ struct ModulesView: View {
         case .some(true):
             Label("已签名", systemImage: "checkmark.seal.fill")
                 .foregroundStyle(.green)
+                .lineLimit(1)
+                .fixedSize()
         case .some(false):
             Label("未签名", systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
+                .lineLimit(1)
+                .fixedSize()
         case .none:
-            Text("检查中…")
+            Text("检查中…").lineLimit(1).fixedSize()
         }
     }
 
