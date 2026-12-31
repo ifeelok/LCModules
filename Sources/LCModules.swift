@@ -5,13 +5,18 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.0"
+let lcModulesVersion = "0.1.1"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
 
 @_silgen_name("LCModulesCheckSignature")
 func lcModulesCheckSignature(_ path: UnsafePointer<CChar>) -> Bool
+
+@_cdecl("LCModulesStart")
+public func lcModulesStart() {
+    Task { @MainActor in ModulesState.shared.reload() }
+}
 
 @_cdecl("LCModulesTabViewController")
 public func lcModulesTabViewController() -> UIViewController {
@@ -143,6 +148,7 @@ final class ModulesState: ObservableObject {
                 }
             }
             await MainActor.run {
+                defer { self.applyBadge() }
                 for index in self.folders.indices {
                     for itemIndex in self.folders[index].items.indices {
                         let id = self.folders[index].items[itemIndex].id
@@ -153,6 +159,17 @@ final class ModulesState: ObservableObject {
                 }
             }
         }
+    }
+
+    func applyBadge() {
+        let count = unsignedItems.count
+        let selector = NSSelectorFromString("setBadge:forTab:")
+        guard let cls = NSClassFromString("LCUITweakHelper"),
+              let method = class_getClassMethod(cls, selector) else { return }
+        typealias Fn = @convention(c) (AnyClass, Selector, NSString?, NSString) -> Bool
+        let fn = unsafeBitCast(method_getImplementation(method), to: Fn.self)
+        _ = fn(cls, selector, count > 0 ? "\(count)" as NSString : nil,
+               "lcmodules")
     }
 
     // MARK: Signing via LiveContainer's internal signer

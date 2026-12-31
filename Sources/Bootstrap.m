@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 extern UIViewController *LCModulesTabViewController(void);
+extern void LCModulesStart(void);
 
 @interface LCUITweakHelper : NSObject
 + (void)registerTabBarItem:(UIViewController * (^)(void))vcBuilder
@@ -47,6 +48,10 @@ static void LCModulesConstructor(void) {
     } tag:@"lcmodules"
      tabBarText:[language hasPrefix:@"zh"] ? @"模块" : @"Modules"
      tabBarSystemImage:@"puzzlepiece.extension"];
+    // Scan now so the unsigned-count badge shows before opening.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCModulesStart();
+    });
 }
 
 const char *LCModulesOwnPath(void) {
