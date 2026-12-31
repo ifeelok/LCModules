@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.1"
+let lcModulesVersion = "0.1.2"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
@@ -93,7 +93,7 @@ final class ModulesState: ObservableObject {
             if a != b { return a < b }
             return $0.localizedStandardCompare($1) == .orderedAscending
         }
-        folders = names.map { folder in
+        folders = ([""] + names).map { folder in
             let dir = root.appendingPathComponent(folder)
             let files = (try? fm.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys:
@@ -364,16 +364,44 @@ struct ModulesView: View {
     @State private var importingFolder: String?
     @State private var newFolderText = ""
     @State private var showNewFolder = false
+    @AppStorage("LCModules.collapsed") private var collapsedRaw = "global"
+    @State private var filter = "all"
 
     private var visibleFolders: [ModuleFolder] {
-        guard !query.isEmpty else { return state.folders }
-        return state.folders.compactMap { folder in
-            let items = folder.items.filter {
-                $0.displayName.localizedCaseInsensitiveContains(query)
+        state.folders.compactMap { folder in
+            var items = folder.items
+            if filter == "unsigned" {
+                items = items.filter { $0.signed == false }
+            } else if filter == "disabled" {
+                items = items.filter { !$0.enabled }
             }
-            return items.isEmpty ? nil
-                : ModuleFolder(name: folder.name, items: items)
+            if !query.isEmpty {
+                items = items.filter {
+                    $0.displayName.localizedCaseInsensitiveContains(query)
+                }
+            }
+            if items.isEmpty && (filter != "all" || !query.isEmpty) {
+                return nil
+            }
+            return ModuleFolder(name: folder.name, items: items)
         }
+    }
+
+    private func isCollapsed(_ folder: ModuleFolder) -> Bool {
+        guard query.isEmpty, filter == "all" else { return false }
+        return collapsedRaw.split(separator: "|")
+            .map(String.init).contains(folder.name.isEmpty ? "<root>" : folder.name)
+    }
+
+    private func toggleCollapsed(_ folder: ModuleFolder) {
+        let key = folder.name.isEmpty ? "<root>" : folder.name
+        var set = collapsedRaw.split(separator: "|").map(String.init)
+        if set.contains(key) {
+            set.removeAll { $0 == key }
+        } else {
+            set.append(key)
+        }
+        collapsedRaw = set.joined(separator: "|")
     }
 
     private var selectedItems: [ModuleItem] {
@@ -413,6 +441,24 @@ struct ModulesView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach([("all", "全部"), ("unsigned", "未签名"),
+                                 ("disabled", "已禁用")], id: \.0) { value, title in
+                            Button(title) { filter = value }
+                                .font(.subheadline.weight(
+                                    filter == value ? .semibold : .regular))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(filter == value
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.12),
+                                    in: Capsule())
+                                .foregroundStyle(filter == value
+                                    ? Color.white : Color.primary)
+                        }
+                        Spacer()
                     }
 
                     ForEach(visibleFolders) { folder in
@@ -548,13 +594,36 @@ struct ModulesView: View {
     private func folderSection(_ folder: ModuleFolder) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(folder.name).font(.headline)
+                Button {
+                    withAnimation { toggleCollapsed(folder) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isCollapsed(folder)
+                              ? "chevron.right" : "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Text(folder.name.isEmpty ? "Tweaks 根目录" : folder.name)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
                 Text("\(folder.items.count)")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Color.secondary.opacity(0.15), in: Capsule())
                     .foregroundStyle(.secondary)
+                let unsigned = folder.items.filter {
+                    $0.signed == false }.count
+                if unsigned > 0 {
+                    Text("\(unsigned) 未签名")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.red.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.red)
+                }
                 Spacer()
                 Button {
                     importingFolder = folder.name
@@ -563,7 +632,9 @@ struct ModulesView: View {
                         .font(.subheadline)
                 }
             }
-            if folder.items.isEmpty {
+            if isCollapsed(folder) {
+                EmptyView()
+            } else if folder.items.isEmpty {
                 Text("暂无模块")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -655,7 +726,7 @@ struct ModulesView: View {
             Menu {
                 ForEach(state.folders.map(\.name).filter { $0 != item.folder },
                         id: \.self) { folder in
-                    Button(folder) { state.move(item, toFolder: folder) }
+                    Button(folder.isEmpty ? "Tweaks 根目录" : folder) { state.move(item, toFolder: folder) }
                 }
             } label: {
                 Label("移动到", systemImage: "folder")
