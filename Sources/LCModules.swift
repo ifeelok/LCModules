@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.2"
+let lcModulesVersion = "0.1.3"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
@@ -259,6 +259,30 @@ final class ModulesState: ObservableObject {
         reload()
     }
 
+    func importFromLink(_ link: String, toFolder folder: String) {
+        guard let url = URL(string: link.trimmingCharacters(
+                in: .whitespacesAndNewlines)),
+              url.scheme?.hasPrefix("http") == true else {
+            message = "链接无效"
+            return
+        }
+        Task {
+            do {
+                let (file, _) = try await URLSession.shared.download(from: url)
+                var name = url.lastPathComponent
+                if !name.hasSuffix(".dylib") { name += ".dylib" }
+                let destination = tweaksURL.appendingPathComponent(folder)
+                    .appendingPathComponent(name)
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: file, to: destination)
+                reload()
+                message = "已导入 \(name)，记得签名"
+            } catch {
+                message = "下载失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     func createFolder(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
@@ -364,6 +388,8 @@ struct ModulesView: View {
     @State private var importingFolder: String?
     @State private var newFolderText = ""
     @State private var showNewFolder = false
+    @State private var linkFolder: String?
+    @State private var linkText = ""
     @AppStorage("LCModules.collapsed") private var collapsedRaw = "global"
     @State private var filter = "all"
 
@@ -411,7 +437,7 @@ struct ModulesView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
                     if let version = state.latestPluginVersion {
                         HStack(spacing: 10) {
                             Image(systemName: "arrow.down.circle.fill")
@@ -462,7 +488,13 @@ struct ModulesView: View {
                     }
 
                     ForEach(visibleFolders) { folder in
-                        folderSection(folder)
+                        Section {
+                            folderItems(folder)
+                        } header: {
+                            folderHeader(folder)
+                                .padding(.vertical, 6)
+                                .background(Color(.systemGroupedBackground))
+                        }
                     }
 
                     Button {
@@ -544,6 +576,21 @@ struct ModulesView: View {
                 }
                 importingFolder = nil
             }
+            .alert("从链接下载 dylib", isPresented: Binding(
+                get: { linkFolder != nil },
+                set: { if !$0 { linkFolder = nil } }
+            )) {
+                TextField("dylib 链接", text: $linkText)
+                Button("取消", role: .cancel) { linkFolder = nil }
+                Button("下载") {
+                    if let folder = linkFolder {
+                        state.importFromLink(linkText, toFolder: folder)
+                    }
+                    linkFolder = nil
+                }
+            } message: {
+                Text("已自动填入剪贴板内容，确认后下载到该文件夹")
+            }
             .alert("重命名", isPresented: Binding(
                 get: { renameItem != nil },
                 set: { if !$0 { renameItem = nil } }
@@ -591,62 +638,120 @@ struct ModulesView: View {
     }
 
     @ViewBuilder
-    private func folderSection(_ folder: ModuleFolder) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button {
-                    withAnimation { toggleCollapsed(folder) }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isCollapsed(folder)
-                              ? "chevron.right" : "chevron.down")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        Text(folder.name.isEmpty ? "Tweaks 根目录" : folder.name)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    }
+    private func folderHeader(_ folder: ModuleFolder) -> some View {
+        HStack {
+            Button {
+                withAnimation { toggleCollapsed(folder) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isCollapsed(folder)
+                          ? "chevron.right" : "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Text(folder.name.isEmpty ? "Tweaks 根目录" : folder.name)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                 }
-                .buttonStyle(.plain)
-                Text("\(folder.items.count)")
+            }
+            .buttonStyle(.plain)
+            Text("\(folder.items.count)")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.secondary.opacity(0.15), in: Capsule())
+                .foregroundStyle(.secondary)
+            let unsigned = folder.items.filter { $0.signed == false }.count
+            if unsigned > 0 {
+                Text("\(unsigned) 未签名")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.15), in: Capsule())
-                    .foregroundStyle(.secondary)
-                let unsigned = folder.items.filter {
-                    $0.signed == false }.count
-                if unsigned > 0 {
-                    Text("\(unsigned) 未签名")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.red.opacity(0.15), in: Capsule())
-                        .foregroundStyle(.red)
-                }
-                Spacer()
+                    .background(Color.red.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.red)
+            }
+            Spacer()
+            Menu {
                 Button {
                     importingFolder = folder.name
                 } label: {
-                    Label("导入", systemImage: "square.and.arrow.down")
-                        .font(.subheadline)
+                    Label("从文件导入", systemImage: "doc.badge.plus")
                 }
-            }
-            if isCollapsed(folder) {
-                EmptyView()
-            } else if folder.items.isEmpty {
-                Text("暂无模块")
+                Button {
+                    linkText = UIPasteboard.general.string ?? ""
+                    linkFolder = folder.name
+                } label: {
+                    Label("从链接下载", systemImage: "link.badge.plus")
+                }
+            } label: {
+                Label("导入", systemImage: "square.and.arrow.down")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 18))
-            } else {
-                ForEach(folder.items) { item in
-                    row(item)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func folderItems(_ folder: ModuleFolder) -> some View {
+        if isCollapsed(folder) {
+            EmptyView()
+        } else if folder.items.isEmpty {
+            Text("暂无模块")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18))
+        } else {
+            ForEach(folder.items) { item in
+                swipeRow(item)
+            }
+        }
+    }
+
+    @State private var swipeOffsets: [String: CGFloat] = [:]
+
+    @ViewBuilder
+    private func swipeRow(_ item: ModuleItem) -> some View {
+        let offset = swipeOffsets[item.id] ?? 0
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 8) {
+                Button {
+                    swipeOffsets[item.id] = 0
+                    state.sign([item])
+                } label: {
+                    Image(systemName: "signature")
+                        .frame(width: 52, height: 52)
+                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(.white)
+                }
+                Button {
+                    swipeOffsets[item.id] = 0
+                    deleteItems = [item]
+                } label: {
+                    Image(systemName: "trash")
+                        .frame(width: 52, height: 52)
+                        .background(Color.red, in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(.white)
                 }
             }
+            .opacity(offset < -20 ? 1 : 0)
+            row(item)
+                .offset(x: offset)
+                .gesture(
+                    DragGesture(minimumDistance: 24)
+                        .onChanged { value in
+                            guard abs(value.translation.width)
+                                    > abs(value.translation.height)
+                            else { return }
+                            swipeOffsets[item.id] = min(
+                                0, max(-124, value.translation.width))
+                        }
+                        .onEnded { value in
+                            withAnimation(.spring(duration: 0.25)) {
+                                swipeOffsets[item.id] =
+                                    value.translation.width < -60 ? -124 : 0
+                            }
+                        })
         }
     }
 
@@ -676,8 +781,14 @@ struct ModulesView: View {
                     signBadge(item)
                     Text(ByteCountFormatter.string(
                         fromByteCount: item.size, countStyle: .file))
+                        .lineLimit(1)
+                        .fixedSize()
                     Text(item.modified.formatted(
-                        date: .abbreviated, time: .shortened))
+                        .dateTime.month(.twoDigits).day(.twoDigits)
+                            .hour(.twoDigits(amPM: .omitted))
+                            .minute(.twoDigits)))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -701,6 +812,14 @@ struct ModulesView: View {
         .padding(12)
         .background(Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 18))
+        .overlay(alignment: .leading) {
+            if item.signed == false {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.red)
+                    .frame(width: 4)
+                    .padding(.vertical, 10)
+            }
+        }
         .contentShape(RoundedRectangle(cornerRadius: 18))
         .onTapGesture {
             if editMode {
@@ -766,7 +885,7 @@ struct ModulesView: View {
                         Spacer()
                         signBadge(item)
                     }
-                    infoRow("文件夹", item.folder)
+                    infoRow("文件夹", item.folder.isEmpty ? "Tweaks 根目录" : item.folder)
                     infoRow("大小", ByteCountFormatter.string(
                         fromByteCount: item.size, countStyle: .file))
                     infoRow("修改时间", item.modified.formatted(
@@ -794,6 +913,17 @@ struct ModulesView: View {
                         detailItem = nil
                     } label: {
                         Label("分享导出", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        let parent = item.url.deletingLastPathComponent()
+                        if let url = URL(string:
+                            "shareddocuments://" + parent.path) {
+                            UIApplication.shared.open(url)
+                        }
+                        detailItem = nil
+                    } label: {
+                        Label("在文件 App 打开所在文件夹",
+                              systemImage: "folder")
                     }
                     Button(role: .destructive) {
                         deleteItems = [item]
