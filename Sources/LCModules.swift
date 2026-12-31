@@ -801,7 +801,7 @@ struct ModulesView: View {
                     Image(systemName: "signature")
                 }
                 .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.circle)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
                 .fixedSize()
             }
