@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-let lcModulesVersion = "0.1.5"
+let lcModulesVersion = "0.1.6"
 
 @_silgen_name("LCModulesOwnPath")
 func lcModulesOwnPath() -> UnsafePointer<CChar>
@@ -769,13 +769,14 @@ struct ModulesView: View {
                   ? "shippingbox" : "puzzlepiece.extension")
                 .font(.title3)
                 .foregroundStyle(item.enabled ? Color.accentColor : .secondary)
-                .frame(width: 36, height: 36)
+                .frame(width: 32, height: 32)
                 .background(Color.secondary.opacity(0.1),
                             in: RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.displayName)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .foregroundStyle(item.enabled ? .primary : .secondary)
                 HStack(spacing: 6) {
                     signBadge(item)
@@ -810,10 +811,12 @@ struct ModulesView: View {
                     get: { item.enabled },
                     set: { _ in state.toggleEnabled(item) }))
                     .labelsHidden()
-                    .controlSize(.small)
+                    .scaleEffect(0.8)
+                    .frame(width: 42)
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity)
         .background(Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 18))
         .overlay(alignment: .leading) {
